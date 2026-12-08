@@ -112,6 +112,7 @@ jobs:
         env:
           KUBECONFIG: /tmp/kubeconfig
         run: |
+          set +e
           count_lines() { docker exec m4281-control-plane sh -c 'wc -l < /var/log/kubernetes/audit/audit.log' | tr -d ' \r'; }
           # entries after line N, JSON lines
           new_entries() { docker exec m4281-control-plane sh -c "tail -n +$(( $1 + 1 )) /var/log/kubernetes/audit/audit.log"; }
@@ -140,6 +141,7 @@ jobs:
             /tmp/costmodel-$v > /tmp/costmodel-$v.log 2>&1 &
             PID=$!
             sleep "$WINDOW_SECONDS"
+            echo "-- costmodel log so far"; head -60 /tmp/costmodel-$v.log | cut -c1-300
             kill -0 $PID && echo "$v still running after window" || echo "$v EXITED early"
             kill $PID 2>/dev/null; wait $PID 2>/dev/null || true
             END=$(count_lines)
