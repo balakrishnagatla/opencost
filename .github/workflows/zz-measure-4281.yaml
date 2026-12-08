@@ -75,8 +75,6 @@ jobs:
                   containerPath: /etc/kubernetes/policies/audit-policy.yaml
                   readOnly: true
           KIND
-          # heredoc indentation: strip leading 10 spaces
-          sed -i 's/^          //' /tmp/audit-cfg/audit-policy.yaml /tmp/audit-cfg/kind.yaml
           kind create cluster --name m4281 --config /tmp/audit-cfg/kind.yaml --wait 120s
           kind get kubeconfig --name m4281 > /tmp/kubeconfig
           docker exec m4281-control-plane ls -la /var/log/kubernetes/audit/
