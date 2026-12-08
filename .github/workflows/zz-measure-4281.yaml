@@ -9,7 +9,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     env:
-      WINDOW_SECONDS: "300"
+      WINDOW_SECONDS: "80"
       SCRAPE_INTERVAL: "30s"
     steps:
       - uses: actions/checkout@v6.0.2
@@ -119,7 +119,7 @@ jobs:
           # 0. idle window
           sleep 5
           S=$(count_lines)
-          sleep 60
+          sleep 20
           E=$(count_lines)
           new_entries "$S" > /tmp/idle.json
           IDLE=$(wc -l < /tmp/idle.json)
@@ -130,6 +130,7 @@ jobs:
             v=$1
             mkdir -p /tmp/oc-config-$v
             START=$(count_lines)
+            KUBERNETES_PORT=tcp://127.0.0.1:6443 \
             COLLECTOR_DATA_SOURCE_ENABLED=true \
             COLLECTOR_SCRAPE_INTERVAL=$SCRAPE_INTERVAL \
             CONFIG_PATH=/tmp/oc-config-$v \
