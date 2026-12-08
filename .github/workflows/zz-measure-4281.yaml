@@ -137,7 +137,7 @@ jobs:
             CONFIG_PATH=/tmp/oc-config-$v \
             CLUSTER_ID=m4281 \
             KUBECONFIG=/tmp/kubeconfig \
-            API_PORT=$([ $v = base ] && echo 9003 || echo 9004) \
+            API_PORT=9003 \
             /tmp/costmodel-$v > /tmp/costmodel-$v.log 2>&1 &
             PID=$!
             sleep "$WINDOW_SECONDS"
@@ -150,7 +150,7 @@ jobs:
             echo "== $v: $N /version entries in ${WINDOW_SECONDS}s"
             echo "-- by userAgent:"
             jq -r '.userAgent' /tmp/audit-$v.json | sort | uniq -c
-            echo "-- first/last timestamp:"; head -1 /tmp/audit-$v.json | jq -r .requestReceivedTimestamp; tail -1 /tmp/audit-$v.json | jq -r .requestReceivedTimestamp
+            echo "-- requests per 30s bucket:"; jq -r ".requestReceivedTimestamp[0:19]" /tmp/audit-$v.json | cut -c1-16 | sort | uniq -c; echo "-- first/last timestamp:"; head -1 /tmp/audit-$v.json | jq -r .requestReceivedTimestamp; tail -1 /tmp/audit-$v.json | jq -r .requestReceivedTimestamp
             echo "-- costmodel log head/tail"; head -30 /tmp/costmodel-$v.log; echo ...; tail -15 /tmp/costmodel-$v.log
             echo "N_$v=$N" >> "$GITHUB_ENV"
             jq -r '.userAgent' /tmp/audit-$v.json | grep -ci costmodel > /tmp/ua-$v.txt || true
