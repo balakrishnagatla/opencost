@@ -1,0 +1,176 @@
+name: zz-measure-4281
+on:
+  push:
+    branches: [ci-measure-4281]
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      WINDOW_SECONDS: "300"
+      SCRAPE_INTERVAL: "30s"
+    steps:
+      - uses: actions/checkout@v6.0.2
+        with:
+          fetch-depth: 3
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Resolve variants
+        run: |
+          FIX_SHA=a56c880
+          BASE_SHA=$(git rev-parse "$FIX_SHA~1")
+          echo "FIX_SHA=$(git rev-parse $FIX_SHA)" >> "$GITHUB_ENV"
+          echo "BASE_SHA=$BASE_SHA" >> "$GITHUB_ENV"
+          git log --oneline -3 "$FIX_SHA"
+          mkdir -p /tmp/src
+          git worktree add /tmp/src/base "$BASE_SHA"
+          git worktree add /tmp/src/fix "$FIX_SHA"
+      - name: Build both variants
+        run: |
+          for v in base fix; do
+            (cd /tmp/src/$v && go build -o /tmp/costmodel-$v ./cmd/costmodel)
+          done
+          ls -la /tmp/costmodel-*
+      - name: Create kind cluster with audit logging
+        run: |
+          mkdir -p /tmp/audit-cfg
+          cat > /tmp/audit-cfg/audit-policy.yaml <<'POL'
+          apiVersion: audit.k8s.io/v1
+          kind: Policy
+          omitStages: ["RequestReceived"]
+          rules:
+            - level: Metadata
+              nonResourceURLs: ["/version"]
+            - level: None
+          POL
+          cat > /tmp/audit-cfg/kind.yaml <<'KIND'
+          kind: Cluster
+          apiVersion: kind.x-k8s.io/v1alpha4
+          nodes:
+            - role: control-plane
+              kubeadmConfigPatches:
+                - |
+                  kind: ClusterConfiguration
+                  apiServer:
+                    extraArgs:
+                      audit-policy-file: /etc/kubernetes/policies/audit-policy.yaml
+                      audit-log-path: /var/log/kubernetes/audit/audit.log
+                      audit-log-maxsize: "500"
+                    extraVolumes:
+                      - name: audit-policy
+                        hostPath: /etc/kubernetes/policies
+                        mountPath: /etc/kubernetes/policies
+                        readOnly: true
+                        pathType: DirectoryOrCreate
+                      - name: audit-logs
+                        hostPath: /var/log/kubernetes/audit
+                        mountPath: /var/log/kubernetes/audit
+                        readOnly: false
+                        pathType: DirectoryOrCreate
+              extraMounts:
+                - hostPath: /tmp/audit-cfg/audit-policy.yaml
+                  containerPath: /etc/kubernetes/policies/audit-policy.yaml
+                  readOnly: true
+          KIND
+          # heredoc indentation: strip leading 10 spaces
+          sed -i 's/^          //' /tmp/audit-cfg/audit-policy.yaml /tmp/audit-cfg/kind.yaml
+          kind create cluster --name m4281 --config /tmp/audit-cfg/kind.yaml --wait 120s
+          kind get kubeconfig --name m4281 > /tmp/kubeconfig
+          docker exec m4281-control-plane ls -la /var/log/kubernetes/audit/
+      - name: Deploy workload
+        env:
+          KUBECONFIG: /tmp/kubeconfig
+        run: |
+          cat <<'YAML' | kubectl apply -f -
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata:
+            name: pausers
+          spec:
+            replicas: 20
+            selector:
+              matchLabels: {app: pausers}
+            template:
+              metadata:
+                labels: {app: pausers}
+              spec:
+                containers:
+                  - name: a
+                    image: registry.k8s.io/pause:3.9
+                  - name: b
+                    image: registry.k8s.io/pause:3.9
+          YAML
+          kubectl rollout status deploy/pausers --timeout=300s
+          kubectl get pods -A --no-headers | wc -l
+          PODS=$(kubectl get pods -A --no-headers | wc -l)
+          CONTAINERS=$(kubectl get pods -A -o jsonpath='{range .items[*]}{range .spec.containers[*]}{.name}{"\n"}{end}{end}' | wc -l)
+          echo "PODS=$PODS" >> "$GITHUB_ENV"
+          echo "CONTAINERS=$CONTAINERS" >> "$GITHUB_ENV"
+          echo "pods=$PODS containers=$CONTAINERS"
+      - name: Measure
+        env:
+          KUBECONFIG: /tmp/kubeconfig
+        run: |
+          count_lines() { docker exec m4281-control-plane sh -c 'wc -l < /var/log/kubernetes/audit/audit.log' | tr -d ' \r'; }
+          # entries after line N, JSON lines
+          new_entries() { docker exec m4281-control-plane sh -c "tail -n +$(( $1 + 1 )) /var/log/kubernetes/audit/audit.log"; }
+
+          # 0. idle window
+          sleep 5
+          S=$(count_lines)
+          sleep 60
+          E=$(count_lines)
+          new_entries "$S" > /tmp/idle.json
+          IDLE=$(wc -l < /tmp/idle.json)
+          echo "IDLE /version in 60s: $IDLE"
+          echo "IDLE_RATE=$IDLE" >> "$GITHUB_ENV"
+
+          run_variant() {
+            v=$1
+            mkdir -p /tmp/oc-config-$v
+            START=$(count_lines)
+            COLLECTOR_DATA_SOURCE_ENABLED=true \
+            COLLECTOR_SCRAPE_INTERVAL=$SCRAPE_INTERVAL \
+            CONFIG_PATH=/tmp/oc-config-$v \
+            CLUSTER_ID=m4281 \
+            KUBECONFIG=/tmp/kubeconfig \
+            API_PORT=$([ $v = base ] && echo 9003 || echo 9004) \
+            /tmp/costmodel-$v > /tmp/costmodel-$v.log 2>&1 &
+            PID=$!
+            sleep "$WINDOW_SECONDS"
+            kill -0 $PID && echo "$v still running after window" || echo "$v EXITED early"
+            kill $PID 2>/dev/null; wait $PID 2>/dev/null || true
+            END=$(count_lines)
+            new_entries "$START" > /tmp/audit-$v.json
+            N=$(wc -l < /tmp/audit-$v.json)
+            echo "== $v: $N /version entries in ${WINDOW_SECONDS}s"
+            echo "-- by userAgent:"
+            jq -r '.userAgent' /tmp/audit-$v.json | sort | uniq -c
+            echo "-- first/last timestamp:"; head -1 /tmp/audit-$v.json | jq -r .requestReceivedTimestamp; tail -1 /tmp/audit-$v.json | jq -r .requestReceivedTimestamp
+            echo "-- costmodel log head/tail"; head -30 /tmp/costmodel-$v.log; echo ...; tail -15 /tmp/costmodel-$v.log
+            echo "N_$v=$N" >> "$GITHUB_ENV"
+            jq -r '.userAgent' /tmp/audit-$v.json | grep -ci costmodel > /tmp/ua-$v.txt || true
+            echo "NUA_$v=$(cat /tmp/ua-$v.txt)" >> "$GITHUB_ENV"
+          }
+          run_variant base
+          sleep 15
+          run_variant fix
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## /version requests to kube-apiserver (PR #4281 measurement)"
+            echo ""
+            echo "| Item | Value |"
+            echo "|---|---|"
+            echo "| Baseline commit | \`$BASE_SHA\` (upstream develop, parent of PR) |"
+            echo "| Fix commit | \`$FIX_SHA\` (PR #4281) |"
+            echo "| Window per variant | ${WINDOW_SECONDS}s, collector scrape interval ${SCRAPE_INTERVAL} (~$((WINDOW_SECONDS/30)) cycles) |"
+            echo "| Pods / containers in cluster | $PODS / $CONTAINERS |"
+            echo "| Idle noise (no costmodel, 60s) | ${IDLE_RATE:-?} |"
+            echo "| Baseline: all /version | ${N_base:-?} (costmodel UA: ${NUA_base:-?}) |"
+            echo "| Fix: all /version | ${N_fix:-?} (costmodel UA: ${NUA_fix:-?}) |"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
